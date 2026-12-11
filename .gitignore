@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# Node
+node_modules/
+*.tsbuildinfo
+# Compiled output of the CDK TypeScript sources
+cdk/**/*.js
+cdk/**/*.d.ts
+!cdk/jest.config.js
+
+# CDK
+cdk.out/
+.cdk.staging/
+
+# Local config and data
+.env
+*.env
+!.env.example
+python-fastapi/data/
+
+# OS and editors
+.DS_Store
+.idea/
+.vscode/
+
+# Compiled output
+typescript-express/dist/
+
+# Local assistant memory (not part of the sample)
+.remember/
+
+# Local tool pin (mise)
+mise.toml
+
+# Review artifacts, attached to the review ticket instead of committed
+scripts/audit/

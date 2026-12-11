@@ -1,0 +1,154 @@
+<!--
+  Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+  SPDX-License-Identifier: MIT-0
+-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Presigned upload example</title>
+  <style>
+    body { font-family: sans-serif; max-width: 42rem; margin: 2rem auto; padding: 0 1rem; }
+    label { display: block; margin-top: 0.75rem; }
+    input, select { width: 100%; box-sizing: border-box; padding: 0.4rem; }
+    button { margin-top: 1rem; padding: 0.5rem 1rem; }
+    pre { background: #f4f4f4; padding: 0.75rem; overflow: auto; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>Presigned upload example</h1>
+  <p>
+    Sample code, not for production. Serve this page from the same origin as the app, and set the
+    stack's <code>allowedOrigin</code> to that origin so S3 accepts the browser requests. The apps
+    in this sample do not send CORS headers.
+  </p>
+
+  <label>App URL <input id="api" value="http://localhost:8000"></label>
+  <label>Bearer token (development only) <input id="token" type="password" autocomplete="off"></label>
+  <label>File <input id="file" type="file"></label>
+  <label>Method for files under the multipart threshold
+    <select id="method"><option>PUT</option><option>POST</option></select>
+  </label>
+  <button id="go">Upload</button>
+
+  <h2>Log</h2>
+  <pre id="log"></pre>
+  <p id="download"></p>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const log = (text) => { $('log').textContent += text + '\n'; };
+
+    // Call one of the app's endpoints.
+    async function api(path, method, body) {
+      const response = await fetch($('api').value.replace(/\/$/, '') + path, {
+        method,
+        headers: { Authorization: 'Bearer ' + $('token').value, 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      const text = await response.text();
+      if (!response.ok) throw new Error(method + ' ' + path + ' failed: ' + response.status + ' ' + text);
+      return text ? JSON.parse(text) : {};
+    }
+
+    // Base64 SHA-256 of the whole file. Fine for a sample. For very large files,
+    // compute it in a streaming way instead of reading the file into memory.
+    async function sha256Base64(file) {
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()));
+      return btoa(String.fromCharCode(...digest));
+    }
+
+    function createUpload(file, sha256, method) {
+      return api('/api/uploads', 'POST', {
+        filename: file.name,
+        content_type: file.type || 'application/octet-stream',
+        size: file.size,
+        sha256,
+        method,
+      });
+    }
+
+    // Presigned PUT. Send exactly the headers the app returned.
+    function putOnce(upload, file) {
+      return fetch(upload.url, { method: 'PUT', headers: upload.headers, body: file });
+    }
+
+    // Presigned POST. The file must be the last field in the form.
+    function postOnce(upload, file) {
+      const form = new FormData();
+      for (const [name, value] of Object.entries(upload.fields)) form.append(name, value);
+      form.append('file', file);
+      return fetch(upload.url, { method: 'POST', body: form });
+    }
+
+    // If S3 answers 403 (the URL expired, or the request was rejected), never retry the
+    // same URL. Cancel the old upload and ask the app for a new one.
+    async function sendWithFreshUrlOnFailure(file, sha256, method, sendOnce, first) {
+      let upload = first;
+      let response = await sendOnce(upload, file);
+      if (response.status === 403) {
+        log('S3 answered 403. Asking the app for a new URL.');
+        await api('/api/uploads/' + upload.file_id, 'DELETE').catch(() => {});
+        upload = await createUpload(file, sha256, method);
+        response = await sendOnce(upload, file);
+      }
+      if (!response.ok) throw new Error('S3 answered ' + response.status + ': ' + (await response.text()));
+      return upload.file_id;
+    }
+
+    // Multipart: send each part. If a part URL fails, ask for a fresh URL for that
+    // part only and keep the parts that were already uploaded.
+    async function uploadMultipart(file, upload) {
+      const partSize = upload.part_size;
+      const urls = new Map(upload.parts.map((p) => [p.part_number, p.url]));
+      const done = [];
+      for (const [number] of urls) {
+        const body = file.slice((number - 1) * partSize, number * partSize);
+        let response = await fetch(urls.get(number), { method: 'PUT', body });
+        if (!response.ok) {
+          log('Part ' + number + ' failed with ' + response.status + '. Asking for a fresh URL.');
+          const fresh = await api('/api/uploads/' + upload.file_id + '/parts', 'POST', { part_numbers: [number] });
+          response = await fetch(fresh.parts[0].url, { method: 'PUT', body });
+        }
+        if (!response.ok) throw new Error('Part ' + number + ' failed: ' + response.status);
+        // The bucket's CORS rule exposes the ETag header to the browser.
+        done.push({ part_number: number, etag: response.headers.get('ETag') });
+        log('Uploaded part ' + number + ' of ' + urls.size);
+      }
+      return done;
+    }
+
+    async function run() {
+      $('log').textContent = '';
+      $('download').textContent = '';
+      const file = $('file').files[0];
+      if (!file) { log('Choose a file first.'); return; }
+      const sha256 = await sha256Base64(file);
+      const method = $('method').value;
+      let fileId;
+
+      const first = await createUpload(file, sha256, method);
+      log('The app chose: ' + first.method);
+      if (first.method === 'MULTIPART') {
+        fileId = first.file_id;
+        const parts = await uploadMultipart(file, first);
+        await api('/api/uploads/' + fileId + '/complete', 'POST', { parts });
+      } else {
+        fileId = await sendWithFreshUrlOnFailure(file, sha256, method, method === 'POST' ? postOnce : putOnce, first);
+        await api('/api/uploads/' + fileId + '/complete', 'POST', {});
+      }
+      log('Upload complete. File ID: ' + fileId);
+
+      const link = await api('/api/files/' + fileId + '/download-url', 'GET');
+      if (/^https:\/\//.test(link.url)) {
+        const anchor = document.createElement('a');
+        anchor.href = link.url;
+        anchor.textContent = 'Download (link expires ' + link.expires_at + ')';
+        $('download').appendChild(anchor);
+      }
+    }
+
+    $('go').addEventListener('click', () => run().catch((err) => log('Error: ' + err.message)));
+  </script>
+</body>
+</html>
